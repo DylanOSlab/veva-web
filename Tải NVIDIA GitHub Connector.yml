@@ -1,0 +1,108 @@
+name: NVIDIA AI - propose a website edit
+
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: 'Describe ONE small change to the demo website (no confidential data)'
+        required: true
+        type: string
+        default: 'Improve the heading and subtitle wording for the VE/VA dashboard, keeping all functionality.'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  propose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - name: Ask NVIDIA for one exact edit
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          CHANGE_REQUEST: ${{ inputs.request }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, sys, urllib.request, urllib.error
+          path = pathlib.Path('index.html')
+          if not path.is_file():
+              sys.exit('index.html not found in repository root')
+          key = os.environ.get('NVIDIA_API_KEY', '').strip()
+          if not key:
+              sys.exit('Missing NVIDIA_API_KEY repository secret')
+          source = path.read_text(encoding='utf-8')
+          if len(source) > 120000:
+              sys.exit('File too large for this demo workflow')
+          system = (
+              'You are editing a single-file HTML/CSS/JavaScript offline demo. '
+              'Make ONE minimal safe edit, preserving all functionality and all other text. '
+              'Do not add external dependencies, network calls, credentials, or data exfiltration. '
+              'Return ONLY a JSON object with exactly two string keys: "old" and "new". '
+              'The old string MUST be an exact unique contiguous substring of the provided source. '
+              'The new string replaces it. No Markdown fences or explanation.'
+          )
+          prompt = 'Requested change: ' + os.environ['CHANGE_REQUEST'] + '\n\nCurrent index.html:\n' + source
+          payload = json.dumps({
+              'model': 'qwen/qwen4-35b-a3b',
+              'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': prompt}],
+              'temperature': 0.1, 'max_tokens': 3500, 'stream': False
+          }).encode('utf-8')
+          req = urllib.request.Request(
+              'https://integrate.api.nvidia.com/v1/chat/completions',
+              data=payload,
+              headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json', 'Accept': 'application/json'},
+              method='POST'
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=120) as response:
+                  result = json.load(response)
+          except urllib.error.HTTPError as exc:
+              sys.exit('NVIDIA API returned HTTP ' + str(exc.code) + '. Check key, model access and rate limits.')
+          except Exception as exc:
+              sys.exit('NVIDIA API request failed: ' + type(exc).__name__)
+          text = result['choices'][0]['message']['content'].strip()
+          text = re.sub(r'^```(?:json)?\s*|\s*```$', '', text).strip()
+          try:
+              edit = json.loads(text)
+          except json.JSONDecodeError:
+              sys.exit('AI did not return valid JSON. Try a smaller, simpler request.')
+          if not isinstance(edit, dict) or set(edit) != {'old', 'new'}:
+              sys.exit('AI response must contain only old and new string fields')
+          old, new = edit['old'], edit['new']
+          if not isinstance(old, str) or not isinstance(new, str) or not old or old == new:
+              sys.exit('Invalid or empty edit')
+          if len(new) > 20000 or source.count(old) != 1:
+              sys.exit('Unsafe edit: old text must occur exactly once; new text must be small')
+          forbidden = ('https://', 'http://', 'fetch(', 'XMLHttpRequest', 'sendBeacon(', '<script src=', 'eval(')
+          if any(x in new and x not in old for x in forbidden):
+              sys.exit('Rejected edit that introduces external/network/script behavior')
+          revised = source.replace(old, new, 1)
+          if not ('<html' in revised and '</html>' in revised and '<script>' in revised):
+              sys.exit('Rejected edit that appears to break HTML structure')
+          path.write_text(revised, encoding='utf-8')
+          print('One bounded edit applied to index.html for review.')
+          PY
+      - name: Create review pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGE_REQUEST: ${{ inputs.request }}
+        run: |
+          if git diff --quiet -- index.html; then
+            echo 'No change was produced.'
+            exit 1
+          fi
+          branch="ai/nvidia-$(date +%Y%m%d%H%M%S)-${GITHUB_RUN_ID}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git add index.html
+          git commit -m 'Propose NVIDIA-assisted demo UI edit'
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" \
+            --title 'Review NVIDIA AI suggestion for VE/VA demo' \
+            --body "AI-generated change for the demo site. Requested: ${CHANGE_REQUEST}. Review the diff and test the HTML before merging. No production Excel integration is included."
